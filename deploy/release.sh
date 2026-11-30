@@ -27,9 +27,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+count=0
 for n in ${NETWORKS//,/ }; do
-  case "$n" in mainnet|signet) ;; *) echo "unknown network: $n" >&2; exit 64 ;; esac
+  case "$n" in mainnet|signet) count=$((count + 1)) ;; *) echo "unknown network: $n" >&2; exit 64 ;; esac
 done
+[ "$count" -gt 0 ] || { echo "no networks given" >&2; exit 64; }
+[[ "$SERVICE_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || { echo "bad user: $SERVICE_USER" >&2; exit 64; }
 if [ -z "$SHA" ]; then
   SHA="$(git ls-remote https://github.com/surgecredit/surge-liquidation-engine.git refs/heads/main | cut -f1)"
 fi
@@ -39,6 +42,9 @@ fi
 # shellcheck disable=SC2016  # expanded on the VM, not here
 REMOTE='set -euo pipefail
 sha="$1"; networks="$2"; dir="$3"; user="$4"
+# One release at a time on this VM.
+exec 9>/run/surge-engine-release.lock
+flock -n 9 || { echo "FAIL another release is running" >&2; exit 1; }
 cd "$dir"
 g() { sudo -u "$user" git "$@"; }
 old="$(g rev-parse HEAD)"
@@ -49,20 +55,37 @@ g merge-base --is-ancestor "$sha" origin/main || { echo "FAIL $sha is not on ori
 g checkout -q main
 g reset -q --hard "$sha"
 new="$(g rev-parse HEAD)"
-if ! g diff --quiet "$old" "$new" -- package.json package-lock.json; then
-  sudo -u "$user" npm ci --omit=dev --no-audit --no-fund >/dev/null
+# node_modules records the lockfile it was installed from, so a failed install is redone on rerun.
+lock="$(sha256sum package-lock.json | cut -d" " -f1)"
+if [ "$(cat node_modules/.release-lock 2>/dev/null || true)" != "$lock" ]; then
+  # Every engine unit shares node_modules: stop all of them so none restarts onto a half-written
+  # tree, and start again any that is not part of this release. Installed as root, then chowned,
+  # like bootstrap.sh.
+  running="$(systemctl list-units "surge-engine@*" --state=active --plain --no-legend | cut -d" " -f1)"
+  for u in $running; do systemctl stop "$u"; done
+  npm ci --omit=dev --no-audit --no-fund >/dev/null
+  printf "%s\n" "$lock" > node_modules/.release-lock
+  chown -R "$user:$user" node_modules
+  for u in $running; do
+    n="${u#surge-engine@}"; n="${n%.service}"
+    case ",$networks," in *",$n,"*) ;; *) systemctl start "$u" ;; esac
+  done
 fi
 for n in ${networks//,/ }; do
-  since="$(date -u "+%Y-%m-%d %H:%M:%S")"
   systemctl restart "surge-engine@$n"
+  # tsx logs from a child process, so match this start by its invocation id, not by MainPID.
+  inv="$(systemctl show -p InvocationID --value "surge-engine@$n")"
+  [ -n "$inv" ] || { echo "FAIL surge-engine@$n has no invocation id" >&2; exit 1; }
   ok=""
   for _ in $(seq 1 24); do
     sleep 5
     systemctl is-active -q "surge-engine@$n" || { echo "FAIL surge-engine@$n not active" >&2; exit 1; }
-    if journalctl -u "surge-engine@$n" --since "$since UTC" --no-pager -o cat | grep -qE "Poll [0-9]+:"; then ok=1; break; fi
+    # Only this start counts, and the log is read whole so grep cannot cut journalctl short.
+    log="$(journalctl "_SYSTEMD_INVOCATION_ID=$inv" --no-pager -o cat)"
+    if grep -qE "Poll [0-9]+:" <<<"$log"; then ok=1; break; fi
   done
   [ -n "$ok" ] || { echo "FAIL surge-engine@$n did not poll within 120 s" >&2; exit 1; }
-  errs="$(journalctl -u "surge-engine@$n" --since "$since UTC" --no-pager -o cat | grep -cE "\[ERR\]" || true)"
+  errs="$(grep -cE "\[ERR\]" <<<"$log" || true)"
   echo "OK surge-engine@$n polling, $errs error line(s) since restart"
 done
 dirty=false; [ -z "$(g status --porcelain)" ] || dirty=true
@@ -70,7 +93,7 @@ echo "RESULT old=$old new=$new dirty=$dirty"'
 
 echo "Deploying $SHA to $VM ($NETWORKS)"
 OUT="$(printf '%s' "$REMOTE" | gcloud compute ssh "$VM" --project "$PROJECT" --zone "$ZONE" --tunnel-through-iap \
-  --command "sudo bash -s -- '$SHA' '$NETWORKS' '$APP_DIR' '$SERVICE_USER'" 2>&1)" || {
+  --command "sudo bash -s -- $(printf '%q ' "$SHA" "$NETWORKS" "$APP_DIR" "$SERVICE_USER")" 2>&1)" || {
   echo "$OUT" >&2
   echo "Deploy failed; metadata not written. Roll back with --sha set to the WAS commit above." >&2
   exit 1
