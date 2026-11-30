@@ -308,6 +308,8 @@ export class Engine {
     batchBuyer?: Address;
     nonceCursor: number;
     usdcBalance: number;
+    /** False after a failed balance read: the kept balance may already be spent. */
+    balanceFresh: boolean;
   }>;
   /** Lane 0's client. The single-position fallback paths still use it directly. */
   private readonly walletClient: WalletClient;
@@ -377,6 +379,7 @@ export class Engine {
       batchBuyer: l.batchBuyerAddress,
       nonceCursor: 0,
       usdcBalance: 0,
+      balanceFresh: false,
     }));
     this.walletClient = this.lanes[0].wallet;
     // Build the client from an explicit config (not just `network`) so an
@@ -1658,7 +1661,13 @@ export class Engine {
   private async buyViaBatchBuyer(items: Array<{ nftId: string; q: BuyQuote }>, buyer: Address): Promise<void> {
     // run() pulls the budget from the sender's own key, so buy from the lane that holds the most
     // USDC and cap at its balance, not the sum across lanes. One lane (mainnet): lane 0, as before.
-    const lane = this.lanes.reduce((best, l) => (l.usdcBalance > best.usdcBalance ? l : best), this.lanes[0]);
+    // A lane whose last balance read failed is left out of the pick, so a spent balance is never budgeted.
+    const fresh = this.lanes.length > 1 ? this.lanes.filter((l) => l.balanceFresh) : this.lanes;
+    if (fresh.length === 0) {
+      this.log.warn("BatchBuyer: no lane has a current USDC balance; buys left for next cycle");
+      return;
+    }
+    const lane = fresh.reduce((best, l) => (l.usdcBalance > best.usdcBalance ? l : best), fresh[0]);
     const laneFunds = this.lanes.length > 1 ? lane.usdcBalance : this.usdcBalance;
     buyer = lane.batchBuyer ?? buyer;
     if (this.lanes.length > 1) {
@@ -2063,8 +2072,10 @@ export class Engine {
             .getUsdcBalance(lane.account.address)
             .then((v) => {
               lane.usdcBalance = v;
+              lane.balanceFresh = true;
             })
             .catch((e) => {
+              lane.balanceFresh = false;
               this.log.debug(`getUsdcBalance failed for lane ${lane.index}: ${errMsg(e)}`);
             }),
         ),
