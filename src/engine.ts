@@ -1451,7 +1451,8 @@ export class Engine {
       affordable.push(it);
     }
     if (affordable.length === 0) return;
-    if (affordable.length === 1) {
+    // With several lanes a lone auction still goes through BatchBuyer, so it is bought from a funded lane.
+    if (affordable.length === 1 && !(this.lanes.length > 1 && this.cfg.batchBuyerAddress)) {
       // No pipelining benefit for a single auction; reuse the normal path.
       await this.buyAuction(affordable[0].nftId, affordable[0].q);
       return;
@@ -1718,6 +1719,8 @@ export class Engine {
     for (let ci = 0; ci < chunks.length; ci++) {
       const chunk = chunks[ci];
       const useNonce = nonceRollback ?? this.takeNonces(1, lane);
+      // A reused nonce must still move the cursor past it, or the next chunk takes it again.
+      if (nonceRollback !== undefined) lane.nonceCursor = useNonce + 1;
       nonceRollback = undefined;
       const budgetRaw = budgetOf(chunk);
       try {
@@ -1832,6 +1835,9 @@ export class Engine {
       chain: this.cfg.chain,
     });
     await this.publicClient.waitForTransactionReceipt({ hash, timeout: RECEIPT_TIMEOUT_MS });
+    // The approval used a nonce outside the cursor: reseed it so the first run() does not collide.
+    lane.nonceCursor = await this.publicClient.getTransactionCount({ address: lane.account.address, blockTag: "pending" });
+    if (lane.index === 0) this.nonceCursor = lane.nonceCursor;
     this.log.success(`BatchBuyer approval confirmed (${hash.slice(0, 10)}…)`);
   }
 
