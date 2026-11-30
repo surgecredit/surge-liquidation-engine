@@ -57,19 +57,26 @@ g reset -q --hard "$sha"
 new="$(g rev-parse HEAD)"
 # node_modules records the lockfile it was installed from, so a failed install is redone on rerun.
 lock="$(sha256sum package-lock.json | cut -d" " -f1)"
+# Units stopped for an install, kept across a failed attempt so a retry still restarts them.
+stopped=/run/surge-engine-release.stopped
 if [ "$(cat node_modules/.release-lock 2>/dev/null || true)" != "$lock" ]; then
   # Every engine unit shares node_modules: stop all of them so none restarts onto a half-written
-  # tree, and start again any that is not part of this release. Installed as root, then chowned,
-  # like bootstrap.sh.
-  running="$(systemctl list-units "surge-engine@*" --state=active --plain --no-legend | cut -d" " -f1)"
-  for u in $running; do systemctl stop "$u"; done
+  # tree. Installed as root, then chowned, like bootstrap.sh.
+  { cat "$stopped" 2>/dev/null || true
+    systemctl list-units "surge-engine@*" --state=active --plain --no-legend | cut -d" " -f1; } | sort -u | grep . > "$stopped.new" || true
+  mv "$stopped.new" "$stopped"
+  while read -r u; do systemctl stop "$u"; done < "$stopped"
   npm ci --omit=dev --no-audit --no-fund >/dev/null
   printf "%s\n" "$lock" > node_modules/.release-lock
   chown -R "$user:$user" node_modules
-  for u in $running; do
+fi
+# node_modules is good now: start again any stopped unit that is not part of this release.
+if [ -f "$stopped" ]; then
+  while read -r u; do
     n="${u#surge-engine@}"; n="${n%.service}"
     case ",$networks," in *",$n,"*) ;; *) systemctl start "$u" ;; esac
-  done
+  done < "$stopped"
+  rm -f "$stopped"
 fi
 for n in ${networks//,/ }; do
   systemctl restart "surge-engine@$n"
