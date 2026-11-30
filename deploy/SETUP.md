@@ -45,6 +45,21 @@ sudo systemctl enable --now surge-engine@mainnet
 Same PID-guard guarantee, no root needed. You give up restart-on-crash and
 start-on-reboot.
 
+## Releasing a new version
+
+From a laptop with gcloud, on a commit that is on `main`:
+
+```bash
+deploy/release.sh                              # origin/main head, mainnet then signet
+deploy/release.sh --sha <sha> --networks mainnet
+```
+
+It refuses a commit that is not on `origin/main` and a checkout with uncommitted
+changes, runs `npm ci` only when the lockfile changed, restarts each unit alone and
+waits for a poll. Then it writes `liquidation-engine-commit` and
+`liquidation-engine-dirty` to the VM metadata, which signer-monitor reads and posts to
+#surge-releases. A `git pull` and restart by hand is not seen there.
+
 ---
 
 ## The one rule
