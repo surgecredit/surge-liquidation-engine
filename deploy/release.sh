@@ -76,7 +76,6 @@ if [ -f "$stopped" ]; then
     n="${u#surge-engine@}"; n="${n%.service}"
     case ",$networks," in *",$n,"*) ;; *) systemctl start "$u" ;; esac
   done < "$stopped"
-  rm -f "$stopped"
 fi
 for n in ${networks//,/ }; do
   systemctl restart "surge-engine@$n"
@@ -95,6 +94,8 @@ for n in ${networks//,/ }; do
   errs="$(grep -cE "\[ERR\]" <<<"$log" || true)"
   echo "OK surge-engine@$n polling, $errs error line(s) since restart"
 done
+# Every unit is back up: drop the record. A failed restart above keeps it for the retry.
+rm -f "$stopped"
 dirty=false; [ -z "$(g status --porcelain)" ] || dirty=true
 echo "RESULT old=$old new=$new dirty=$dirty"'
 
