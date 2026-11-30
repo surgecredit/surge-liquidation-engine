@@ -57,8 +57,9 @@ deploy/release.sh --sha <sha> --networks mainnet
 It refuses a commit that is not on `origin/main` and a checkout with uncommitted
 changes, runs `npm ci` only when the lockfile changed, restarts each unit alone and
 waits for a poll. Then it writes `liquidation-engine-commit` and
-`liquidation-engine-dirty` to the VM metadata, which signer-monitor reads and posts to
-#surge-releases. A `git pull` and restart by hand is not seen there.
+`liquidation-engine-dirty` to the VM metadata, which signer-monitor's release check
+(surgecredit/surge-uptime-monitor#109) reads and posts to #surge-releases. A `git pull`
+and restart by hand is not seen there.
 
 ---
 
