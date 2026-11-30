@@ -308,6 +308,8 @@ export class Engine {
     batchBuyer?: Address;
     nonceCursor: number;
     usdcBalance: number;
+    /** False after a failed balance read: the kept balance may already be spent. */
+    balanceFresh: boolean;
   }>;
   /** Lane 0's client. The single-position fallback paths still use it directly. */
   private readonly walletClient: WalletClient;
@@ -377,6 +379,7 @@ export class Engine {
       batchBuyer: l.batchBuyerAddress,
       nonceCursor: 0,
       usdcBalance: 0,
+      balanceFresh: false,
     }));
     this.walletClient = this.lanes[0].wallet;
     // Build the client from an explicit config (not just `network`) so an
@@ -1451,7 +1454,8 @@ export class Engine {
       affordable.push(it);
     }
     if (affordable.length === 0) return;
-    if (affordable.length === 1) {
+    // With several lanes a lone auction still goes through BatchBuyer, so it is bought from a funded lane.
+    if (affordable.length === 1 && !(this.lanes.length > 1 && this.cfg.batchBuyerAddress)) {
       // No pipelining benefit for a single auction; reuse the normal path.
       await this.buyAuction(affordable[0].nftId, affordable[0].q);
       return;
@@ -1655,6 +1659,25 @@ export class Engine {
    * landed. Per-id outcomes come from the Bought events.
    */
   private async buyViaBatchBuyer(items: Array<{ nftId: string; q: BuyQuote }>, buyer: Address): Promise<void> {
+    // run() pulls the budget from the sender's own key, so buy from the lane that holds the most
+    // USDC and cap at its balance, not the sum across lanes. One lane (mainnet): lane 0, as before.
+    // A lane whose last balance read failed is left out of the pick, so a spent balance is never budgeted.
+    const fresh = this.lanes.length > 1 ? this.lanes.filter((l) => l.balanceFresh) : this.lanes;
+    if (fresh.length === 0) {
+      this.log.warn("BatchBuyer: no lane has a current USDC balance; buys left for next cycle");
+      return;
+    }
+    const lane = fresh.reduce((best, l) => (l.usdcBalance > best.usdcBalance ? l : best), fresh[0]);
+    const laneFunds = this.lanes.length > 1 ? lane.usdcBalance : this.usdcBalance;
+    buyer = lane.batchBuyer ?? buyer;
+    if (this.lanes.length > 1) {
+      let sum = 0;
+      items = items.filter((it) => (sum + it.q.priceUsdc <= laneFunds ? ((sum += it.q.priceUsdc), true) : false));
+      if (items.length < 1) {
+        this.log.warn(`BatchBuyer: lane ${lane.index} holds ${laneFunds.toFixed(2)} USDC, too little for any open auction`);
+        return;
+      }
+    }
     const grandTotal = items.reduce((sum, it) => sum + it.q.priceUsdc, 0);
     if (grandTotal <= 0) return;
 
@@ -1666,7 +1689,7 @@ export class Engine {
     // and each pulls its own budget before any of them refunds, so peak usage
     // is the SUM of chunk budgets -- a flat 1.25x per chunk can exceed the
     // balance even when the unmultiplied total fits, and the pull would revert.
-    const multiplier = Math.min(1.25, this.usdcBalance / grandTotal);
+    const multiplier = Math.min(1.25, laneFunds / grandTotal);
     const budgetOf = (chunk: typeof items) => {
       const sub = chunk.reduce((sum, it) => sum + it.q.priceUsdc, 0);
       return parseUnits((sub * multiplier).toFixed(this.net.usdcDecimals), this.net.usdcDecimals);
@@ -1677,6 +1700,7 @@ export class Engine {
 
     try {
       await this.ensureBatchBuyerAllowance(
+        lane,
         buyer,
         parseUnits((grandTotal * multiplier).toFixed(this.net.usdcDecimals), this.net.usdcDecimals),
       );
@@ -1692,7 +1716,7 @@ export class Engine {
     let nonceRollback: number | undefined;
 
     this.log.action(
-      `BatchBuyer: buying ${items.length} auction(s) in ${chunks.length} tx: #${items.map((i) => i.nftId).join(", #")}`,
+      `BatchBuyer (lane ${lane.index}): buying ${items.length} auction(s) in ${chunks.length} tx: #${items.map((i) => i.nftId).join(", #")}`,
     );
 
     // Chunks are SUBMITTED one at a time, then their receipts awaited together.
@@ -1703,13 +1727,15 @@ export class Engine {
     const submitted: Array<{ chunk: typeof items; hash: `0x${string}` }> = [];
     for (let ci = 0; ci < chunks.length; ci++) {
       const chunk = chunks[ci];
-      const useNonce = nonceRollback ?? this.takeNonces(1);
+      const useNonce = nonceRollback ?? this.takeNonces(1, lane);
+      // A reused nonce must still move the cursor past it, or the next chunk takes it again.
+      if (nonceRollback !== undefined) lane.nonceCursor = useNonce + 1;
       nonceRollback = undefined;
       const budgetRaw = budgetOf(chunk);
       try {
         const hash = await this.sendWithNonceRetry(`BatchBuyer (nonce ${useNonce}, ${chunk.length} ids)`, () =>
-          this.walletClient.writeContract({
-            account: this.cfg.account,
+          lane.wallet.writeContract({
+            account: lane.account,
             address: buyer,
             abi: batchBuyerAbi,
             functionName: "run",
@@ -1725,7 +1751,7 @@ export class Engine {
           // Never consumed on-chain -- hand it to the next chunk rather than
           // stepping past it.
           nonceRollback = useNonce;
-          this.lanes[0].nonceCursor = useNonce;
+          lane.nonceCursor = useNonce;
           this.lastNonceSyncTs = 0;
           continue;
         }
@@ -1799,18 +1825,18 @@ export class Engine {
    * separate from the one the AuctionHouse holds. Approved unlimited once, so
    * no later cycle pays for an approval round-trip before buying.
    */
-  private async ensureBatchBuyerAllowance(buyer: Address, need: bigint): Promise<void> {
+  private async ensureBatchBuyerAllowance(lane: (typeof this.lanes)[number], buyer: Address, need: bigint): Promise<void> {
     const current = (await this.publicClient.readContract({
       address: this.net.usdcAddress,
       abi: erc20Abi,
       functionName: "allowance",
-      args: [this.cfg.account.address, buyer],
+      args: [lane.account.address, buyer],
     })) as bigint;
     if (current >= need) return;
 
-    this.log.info(`Approving USDC to BatchBuyer ${buyer} (unlimited, one time)`);
-    const hash = await this.walletClient.writeContract({
-      account: this.cfg.account,
+    this.log.info(`Approving USDC to BatchBuyer ${buyer} from lane ${lane.index} (unlimited, one time)`);
+    const hash = await lane.wallet.writeContract({
+      account: lane.account,
       address: this.net.usdcAddress,
       abi: erc20Abi,
       functionName: "approve",
@@ -1818,6 +1844,9 @@ export class Engine {
       chain: this.cfg.chain,
     });
     await this.publicClient.waitForTransactionReceipt({ hash, timeout: RECEIPT_TIMEOUT_MS });
+    // The approval used a nonce outside the cursor: reseed it so the first run() does not collide.
+    lane.nonceCursor = await this.publicClient.getTransactionCount({ address: lane.account.address, blockTag: "pending" });
+    if (lane.index === 0) this.nonceCursor = lane.nonceCursor;
     this.log.success(`BatchBuyer approval confirmed (${hash.slice(0, 10)}…)`);
   }
 
@@ -2043,8 +2072,10 @@ export class Engine {
             .getUsdcBalance(lane.account.address)
             .then((v) => {
               lane.usdcBalance = v;
+              lane.balanceFresh = true;
             })
             .catch((e) => {
+              lane.balanceFresh = false;
               this.log.debug(`getUsdcBalance failed for lane ${lane.index}: ${errMsg(e)}`);
             }),
         ),
