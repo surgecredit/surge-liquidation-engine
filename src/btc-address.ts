@@ -37,7 +37,8 @@ function convertBits(data: number[], from: number, to: number): number[] | null 
 }
 
 function isValidSegwit(addr: string, hrps: string[]): boolean {
-  if (addr.length > 90 || (addr !== addr.toLowerCase() && addr !== addr.toUpperCase())) return false;
+  if (addr.length > 90 || !/^[\x21-\x7e]+$/.test(addr)) return false;
+  if (addr !== addr.toLowerCase() && addr !== addr.toUpperCase()) return false;
   const a = addr.toLowerCase();
   const sep = a.lastIndexOf("1");
   if (sep < 1 || sep + 7 > a.length) return false;
@@ -81,5 +82,5 @@ function isValidBase58(addr: string, versions: number[]): boolean {
 export function isValidBtcAddress(addr: string, mainnet: boolean): boolean {
   return mainnet
     ? isValidSegwit(addr, ["bc"]) || isValidBase58(addr, [0x00, 0x05])
-    : isValidSegwit(addr, ["tb", "bcrt"]) || isValidBase58(addr, [0x6f, 0xc4]);
+    : isValidSegwit(addr, ["tb"]) || isValidBase58(addr, [0x6f, 0xc4]);
 }

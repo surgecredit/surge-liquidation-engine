@@ -36,7 +36,7 @@ done
 if [ -z "$SHA" ]; then
   SHA="$(git ls-remote https://github.com/surgecredit/surge-liquidation-engine.git refs/heads/main | cut -f1)"
 fi
-[[ "$SHA" =~ ^[0-9a-f]{7,40}$ ]] || { echo "bad sha: $SHA" >&2; exit 64; }
+[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "bad sha (need the full 40 characters): $SHA" >&2; exit 64; }
 
 # Runs on the VM as root. Refuses a dirty checkout or a commit that is not on origin/main.
 # shellcheck disable=SC2016  # expanded on the VM, not here
@@ -56,6 +56,11 @@ g merge-base --is-ancestor "$sha" origin/main || { echo "FAIL $sha is not on ori
 g checkout -q main
 g reset -q --hard "$sha"
 new="$(g rev-parse HEAD)"
+# Fetched before any unit stops, so a failed download leaves the engines running.
+stage="$(mktemp -d /root/surge-engine-release.XXXXXX)"
+raw="https://raw.githubusercontent.com/surgecredit/surge-liquidation-engine/$sha"
+curl -fsS --max-time 30 -o "$stage/secrets" "$raw/deploy/surge-engine-secrets"
+curl -fsS --max-time 30 -o "$stage/unit" "$raw/deploy/surge-engine@.service"
 # node_modules records the lockfile it was installed from, so a failed install is redone on rerun.
 lock="$(sha256sum package-lock.json | cut -d" " -f1)"
 # Units stopped for an install, kept across a failed attempt so a retry still restarts them.
@@ -72,12 +77,8 @@ if [ "$(cat node_modules/.release-lock 2>/dev/null || true)" != "$lock" ]; then
   printf "%s\n" "$lock" > node_modules/.release-lock
   chown -R "$user:$user" node_modules
 fi
-# Root runs the secret loader and the unit, so it takes them from GitHub at this exact commit,
+# Root runs the secret loader and the unit, so it installs them from GitHub at this exact commit,
 # never from the checkout, which the service user can write.
-stage="$(mktemp -d /root/surge-engine-release.XXXXXX)"
-raw="https://raw.githubusercontent.com/surgecredit/surge-liquidation-engine/$sha"
-curl -fsS --max-time 30 -o "$stage/secrets" "$raw/deploy/surge-engine-secrets"
-curl -fsS --max-time 30 -o "$stage/unit" "$raw/deploy/surge-engine@.service"
 install -o root -g root -m 755 "$stage/secrets" /usr/local/sbin/surge-engine-secrets
 sed "s|^User=.*|User=$user|; s|^Group=.*|Group=$user|; s|^WorkingDirectory=.*|WorkingDirectory=$dir|; s|^ExecStart=.*|ExecStart=$dir/node_modules/.bin/tsx src/index.ts|" \
   "$stage/unit" > /etc/systemd/system/surge-engine@.service
