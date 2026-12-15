@@ -54,7 +54,8 @@ const CROSS_NETWORK_SENSITIVE = [
 }
 
 import { base, baseSepolia } from "viem/chains";
-import { isBtcAddressForChain, getAuctionNetworkConfig, type Network } from "@surgecredit/auction-sdk";
+import { getAuctionNetworkConfig, type Network } from "@surgecredit/auction-sdk";
+import { isValidBtcAddress } from "./btc-address.js";
 import type { Account, Address, Chain } from "viem";
 
 function req(name: string): string {
@@ -226,11 +227,11 @@ export function loadConfig(): Config {
   const lanes = accounts.map((a, i) => ({ account: a, batchBuyerAddress: buyers[i] }));
 
   const recipientBtcAddress = req("RECIPIENT_BTC_ADDRESS");
-  if (!isBtcAddressForChain(recipientBtcAddress, chain.id)) {
+  if (!isValidBtcAddress(recipientBtcAddress, chain.id === 8453)) {
     throw new Error(
       `RECIPIENT_BTC_ADDRESS "${recipientBtcAddress}" is not a valid ${
         network === "mainnet" ? "mainnet" : "testnet"
-      } Bitcoin address for ${network}. Seized BTC sent to a wrong-network address is unspendable.`,
+      } Bitcoin address for ${network} (prefix, checksum and length are checked). Seized BTC sent to it would be unspendable.`,
     );
   }
 

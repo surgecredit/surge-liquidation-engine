@@ -90,6 +90,28 @@ fanout, and public endpoints answer with `Request exceeds defined limit`. A thro
 shows up as slower detection, which is the thing this setup exists to
 minimize. Raise `POLL_INTERVAL_MS` until your provider is comfortable.
 
+## Signing key in Secret Manager
+
+The key can live in Secret Manager instead of `.env.<network>`. Before each
+start, `surge-engine-secrets` (root) reads the secret named in
+`/etc/surge-engine/<network>.secret` and writes it to
+`/run/surge-engine/<network>.env` (root-only, tmpfs), which the unit loads as an
+EnvironmentFile. The secret's value is the env line, e.g. `PRIVATE_KEY=0x...`.
+
+```
+# /etc/surge-engine/mainnet.secret (root:root 600)
+SECRET=liquidation-engine-mainnet-keys
+PROJECT=<gcp-project>
+```
+
+Keep an explicit empty `PRIVATE_KEY=` (and `PRIVATE_KEYS=`) in `.env.<network>`
+so the shared `.env` fallback stays blocked. The VM's service account needs
+`roles/secretmanager.secretAccessor` on that one secret and the `cloud-platform`
+scope. If the secret cannot be read, a restart reuses the key loaded at the last
+start from the same secret (tmpfs, so not across a reboot); with none, the unit
+fails to start rather than running without a key. Root on the VM can still read the key from the
+process environment; this keeps it off disk, out of backups and snapshots.
+
 ## The buy ledger
 
 `liquidation-timings.md` is appended in the working directory and is the
