@@ -48,8 +48,9 @@ id -u "$SERVICE_USER" >/dev/null 2>&1 || \
 
 say "dependencies (production only)"
 cd "$APP_DIR"
-# --omit=dev skips typescript and the type packages.
-npm ci --omit=dev
+# --omit=dev skips typescript and the type packages. --ignore-scripts: this runs as
+# root, so no dependency install script runs with it.
+npm ci --omit=dev --ignore-scripts
 
 say "git safe.directory"
 # We chown the checkout to the service user below, which makes every later
@@ -88,6 +89,7 @@ sed "s|^WorkingDirectory=.*|WorkingDirectory=${APP_DIR}|; \
      s|^User=.*|User=${SERVICE_USER}|; s|^Group=.*|Group=${SERVICE_USER}|" \
   "$APP_DIR/deploy/surge-engine@.service" > /etc/systemd/system/surge-engine@.service
 chmod 644 /etc/systemd/system/surge-engine@.service
+install -o root -g root -m 755 "$APP_DIR/deploy/surge-engine-secrets" /usr/local/sbin/surge-engine-secrets
 sed "s|/var/www/surge-liquidation-engine|${APP_DIR}|g" "$APP_DIR/deploy/logrotate-surge" > /etc/logrotate.d/surge
 chmod 644 /etc/logrotate.d/surge
 systemctl daemon-reload

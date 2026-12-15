@@ -2,7 +2,7 @@
 # Deploy a commit on main to the liquidation-engine VM and record it for #surge-releases.
 #
 #   deploy/release.sh                          # origin/main head, mainnet then signet
-#   deploy/release.sh --sha 9f7b647 --networks mainnet
+#   deploy/release.sh --sha 9f7b647d6dd3fb234dfa25d766af82d6efd91913 --networks mainnet   # full 40-char sha
 #
 # Run from a laptop with gcloud (IAP SSH). On the VM it fast-forwards the checkout to the
 # commit, runs npm ci only when the lockfile changed, restarts each unit one at a time and
@@ -36,12 +36,13 @@ done
 if [ -z "$SHA" ]; then
   SHA="$(git ls-remote https://github.com/surgecredit/surge-liquidation-engine.git refs/heads/main | cut -f1)"
 fi
-[[ "$SHA" =~ ^[0-9a-f]{7,40}$ ]] || { echo "bad sha: $SHA" >&2; exit 64; }
+[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "bad sha (need the full 40 characters): $SHA" >&2; exit 64; }
 
 # Runs on the VM as root. Refuses a dirty checkout or a commit that is not on origin/main.
 # shellcheck disable=SC2016  # expanded on the VM, not here
 REMOTE='set -euo pipefail
 sha="$1"; networks="$2"; dir="$3"; user="$4"
+[ "${#sha}" -eq 40 ] || { echo "FAIL pass the full 40-character sha" >&2; exit 1; }
 # One release at a time on this VM.
 exec 9>/run/surge-engine-release.lock
 flock -n 9 || { echo "FAIL another release is running" >&2; exit 1; }
@@ -55,6 +56,11 @@ g merge-base --is-ancestor "$sha" origin/main || { echo "FAIL $sha is not on ori
 g checkout -q main
 g reset -q --hard "$sha"
 new="$(g rev-parse HEAD)"
+# Fetched before any unit stops, so a failed download leaves the engines running.
+stage="$(mktemp -d /root/surge-engine-release.XXXXXX)"
+raw="https://raw.githubusercontent.com/surgecredit/surge-liquidation-engine/$sha"
+curl -fsS --max-time 30 -o "$stage/secrets" "$raw/deploy/surge-engine-secrets"
+curl -fsS --max-time 30 -o "$stage/unit" "$raw/deploy/surge-engine@.service"
 # node_modules records the lockfile it was installed from, so a failed install is redone on rerun.
 lock="$(sha256sum package-lock.json | cut -d" " -f1)"
 # Units stopped for an install, kept across a failed attempt so a retry still restarts them.
@@ -66,10 +72,19 @@ if [ "$(cat node_modules/.release-lock 2>/dev/null || true)" != "$lock" ]; then
     systemctl list-units "surge-engine@*" --state=active --plain --no-legend | cut -d" " -f1; } | sort -u | grep . > "$stopped.new" || true
   mv "$stopped.new" "$stopped"
   while read -r u; do systemctl stop "$u"; done < "$stopped"
-  npm ci --omit=dev --no-audit --no-fund >/dev/null
+  # --ignore-scripts: this runs as root, so no dependency install script runs with it.
+  npm ci --omit=dev --no-audit --no-fund --ignore-scripts >/dev/null
   printf "%s\n" "$lock" > node_modules/.release-lock
   chown -R "$user:$user" node_modules
 fi
+# Root runs the secret loader and the unit, so it installs them from GitHub at this exact commit,
+# never from the checkout, which the service user can write.
+install -o root -g root -m 755 "$stage/secrets" /usr/local/sbin/surge-engine-secrets
+sed "s|^User=.*|User=$user|; s|^Group=.*|Group=$user|; s|^WorkingDirectory=.*|WorkingDirectory=$dir|; s|^ExecStart=.*|ExecStart=$dir/node_modules/.bin/tsx src/index.ts|" \
+  "$stage/unit" > /etc/systemd/system/surge-engine@.service
+rm -rf "$stage"
+chmod 644 /etc/systemd/system/surge-engine@.service
+systemctl daemon-reload
 # node_modules is good now: start again any stopped unit that is not part of this release.
 if [ -f "$stopped" ]; then
   while read -r u; do

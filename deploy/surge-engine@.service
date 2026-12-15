@@ -6,9 +6,10 @@
 # which is the point: two engines sharing PRIVATE_KEYS hand out the same
 # nonces and both stall.
 #
-# No EnvironmentFile and no secret store. config.ts already loads
-# .env.testnet / .env.mainnet itself (dotenv, relative to WorkingDirectory),
-# so the env file that is already sitting in the checkout is the config.
+# config.ts loads .env.testnet / .env.mainnet itself (dotenv, relative to
+# WorkingDirectory). The signing key can instead come from Secret Manager:
+# surge-engine-secrets (root, before each start) writes it to a root-only file
+# on tmpfs that systemd reads below. See deploy/SETUP.md.
 #
 # Set User= to whoever owns the checkout, and make sure the env file is
 # readable by them and nobody else:
@@ -36,6 +37,10 @@ Environment=WEB_UI=0
 # Forced empty: a stale pinned list makes the engine blind to every auction
 # outside it, which is what stranded 101 signet auctions at the Dutch floor.
 Environment=POSITION_IDS=
+
+# Key from Secret Manager when /etc/surge-engine/%i.secret exists; empty otherwise.
+ExecStartPre=+/usr/local/sbin/surge-engine-secrets %i
+EnvironmentFile=-/run/surge-engine/%i.env
 
 ExecStart=/var/www/surge-liquidation-engine/node_modules/.bin/tsx src/index.ts
 
