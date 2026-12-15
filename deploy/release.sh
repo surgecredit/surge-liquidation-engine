@@ -2,7 +2,7 @@
 # Deploy a commit on main to the liquidation-engine VM and record it for #surge-releases.
 #
 #   deploy/release.sh                          # origin/main head, mainnet then signet
-#   deploy/release.sh --sha 9f7b647 --networks mainnet
+#   deploy/release.sh --sha 9f7b647d6dd3fb234dfa25d766af82d6efd91913 --networks mainnet   # full 40-char sha
 #
 # Run from a laptop with gcloud (IAP SSH). On the VM it fast-forwards the checkout to the
 # commit, runs npm ci only when the lockfile changed, restarts each unit one at a time and
